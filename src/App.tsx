@@ -1,111 +1,1002 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Activity, ArrowLeft, ArrowRight, Flag, CalendarClock, BookOpen, Brain, CheckCircle2, Clock3, CloudUpload, Download, Flame, House, Leaf, Library, Plus, Play, Search, Settings, Sparkles, Sprout, X, AlertCircle, Check, Trash2, Mail, Smartphone } from 'lucide-react'
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis } from 'recharts'
-import { supabase } from './lib/supabase'
-import { importSchema } from './lib/import-schema'
-import { getFsrsCard, newFsrsCard, rateFsrsCard, Rating } from './lib/fsrs'
-
-type Deck = { id:string; name:string; cards:number; due:number }
-type CardRow = { id:string; deck_id:string; created_at:string; flag:number; buried_until:string|null; card_type:'basic'|'cloze'; front:string|null; back:string|null; cloze_text:string|null; tags:string[]; card_scheduling:{fsrs_state:any;due_at:string}|null }
-const sample = JSON.stringify({deck:'Biology',cards:[{type:'basic',front:'What is the powerhouse of the cell?',back:'Mitochondrion',tags:['cell']},{type:'cloze',text:'Photosynthesis takes place in the {{c1::chloroplast}}.'},{front:'What molecule stores genetic information?',back:'DNA'}]},null,2)
-const nav = [{label:'Dashboard',icon:House},{label:'Library',icon:Library},{label:'Import',icon:CloudUpload},{label:'Study',icon:Brain},{label:'Statistics',icon:Activity},{label:'Settings',icon:Settings}]
-export default function App(){
- const [page,setPage]=useState('Dashboard'),[uid,setUid]=useState(''),[ready,setReady]=useState(false),[authError,setAuthError]=useState('')
- const [decks,setDecks]=useState<Deck[]>([]),[cards,setCards]=useState<CardRow[]>([]),[logs,setLogs]=useState<any[]>([]),[studyOrder,setStudyOrder]=useState<'fsrs'|'deck'|'random'>('fsrs'),[returnPositions,setReturnPositions]=useState({again:10,hard:30,good:60,easy:100})
- const [json,setJson]=useState(''),[parsed,setParsed]=useState<any>(null),[invalid,setInvalid]=useState<string[]>([]),[preview,setPreview]=useState(false)
- const [error,setError]=useState(''),[notice,setNotice]=useState(''),[search,setSearch]=useState(''),[busy,setBusy]=useState(false)
- const [activeDeck,setActiveDeck]=useState<Deck|null>(null),[queue,setQueue]=useState<CardRow[]>([]),[revealed,setRevealed]=useState(false),[sessionTotal,setSessionTotal]=useState(0),[sessionReviewed,setSessionReviewed]=useState(0),[sessionAgain,setSessionAgain]=useState(0),[sessionStarted,setSessionStarted]=useState(0)
- const [reviewHistory,setReviewHistory]=useState<CardRow[]>([]),[previewCard,setPreviewCard]=useState<CardRow|null>(null),[lastReview,setLastReview]=useState<{logId:string;card:CardRow;previousState:any}|null>(null)
- const [accountEmail,setAccountEmail]=useState(''),[accountBusy,setAccountBusy]=useState(false),[accountMessage,setAccountMessage]=useState(''),[isAnonymous,setIsAnonymous]=useState(true)
- const load=useCallback(async(id:string)=>{
-  if(!supabase)return
-  const [d,c,l,p]=await Promise.all([
-   supabase.from('decks').select('id,name').eq('user_id',id).order('created_at'),
-   supabase.from('cards').select('id,deck_id,created_at,card_type,front,back,cloze_text,tags,flag,buried_until,card_scheduling(fsrs_state,due_at)').eq('user_id',id),
-   supabase.from('review_logs').select('id,reviewed_at,rating').eq('user_id',id).order('reviewed_at',{ascending:false}).limit(1000),
-   supabase.from('profiles').upsert({id}).select('study_order,again_position_pct,hard_position_pct,good_position_pct,easy_position_pct').single()
-  ])
-  if(d.error)throw d.error;if(c.error)throw c.error;if(l.error)throw l.error;if(p.error)throw p.error
-  setStudyOrder(p.data.study_order==='deck'||p.data.study_order==='random'?p.data.study_order:'fsrs');setReturnPositions({again:p.data.again_position_pct??10,hard:p.data.hard_position_pct??30,good:p.data.good_position_pct??60,easy:p.data.easy_position_pct??100})
-  const cr=(c.data??[]) as unknown as CardRow[]
-  setCards(cr);setLogs(l.data??[])
-  setDecks((d.data??[]).map(x=>{const own=cr.filter(y=>y.deck_id===x.id);return {...x,cards:own.length,due:own.filter(y=>(!y.buried_until||Date.parse(y.buried_until)<=Date.now())&&(!y.card_scheduling?.due_at||Date.parse(y.card_scheduling.due_at)<=Date.now())).length}}))
- },[])
- useEffect(()=>{let live=true;(async()=>{if(!supabase)throw Error('Supabase URL or publishable key is missing.')
-  const {data:s,error:e}=await supabase.auth.getSession();if(e)throw e
-  let user=s.session?.user
-  if(!user){const {data,error}=await supabase.auth.signInAnonymously();if(error)throw error;user=data.user??undefined}
-  if(!user)throw Error('Could not create a personal session.')
-  if(live){setUid(user.id);setAccountEmail(user.email??'');setIsAnonymous(Boolean(user.is_anonymous));await load(user.id);setReady(true)}
- })().catch(e=>{if(live){const message=String(e?.message??e);setAuthError(message.includes('anonymous_provider_disabled')?'Anonymous sign-in is unavailable on this device. Enter the email linked to your Amplicard account to continue.':message);setReady(true)}})
- return()=>{live=false}},[load])
- const refresh=async()=>{if(uid)await load(uid)}
- useEffect(()=>{if(!uid)return;const syncOnReturn=()=>{if(document.visibilityState==='visible')load(uid).catch((e:any)=>setError(e.message))};window.addEventListener('focus',syncOnReturn);document.addEventListener('visibilitychange',syncOnReturn);return()=>{window.removeEventListener('focus',syncOnReturn);document.removeEventListener('visibilitychange',syncOnReturn)}},[uid,load])
- useEffect(()=>{const onKey=(e:KeyboardEvent)=>{const target=e.target as HTMLElement|null;if(target&&(['INPUT','TEXTAREA','SELECT'].includes(target.tagName)||target.isContentEditable))return;if(page!=='Study'||!queue.length||busy)return;if(e.code==='Space'&&!revealed){e.preventDefault();setRevealed(true);return}if(revealed){const key=e.key;const map:Record<string,Rating>={'1':Rating.Again,'2':Rating.Hard,'3':Rating.Good,'4':Rating.Easy};if(map[key]!==undefined){e.preventDefault();void grade(map[key])}}};window.addEventListener('keydown',onKey);return()=>window.removeEventListener('keydown',onKey)},[page,queue,revealed,busy])
- const due=decks.reduce((n,d)=>n+d.due,0),today=new Date();today.setHours(0,0,0,0)
- const todayCount=logs.filter(x=>Date.parse(x.reviewed_at)>=today.getTime()).length
- const chart=useMemo(()=>{const m=new Map<string,number>();for(let i=29;i>=0;i--){const d=new Date();d.setDate(d.getDate()-i);m.set(d.toLocaleDateString('en-GB',{day:'2-digit',month:'short'}),0)}logs.forEach(x=>{const k=new Date(x.reviewed_at).toLocaleDateString('en-GB',{day:'2-digit',month:'short'});if(m.has(k))m.set(k,(m.get(k)??0)+1)});return [...m].map(([day,cards])=>({day,cards}))},[logs])
- const filtered=decks.filter(d=>d.name.toLowerCase().includes(search.toLowerCase()))
- function validate(){setError('');let raw:any;try{raw=JSON.parse(json)}catch{setError('JSON syntax invalid.');return}
-  if(!raw||!Array.isArray(raw.cards)){setError('Expected an object with a cards array.');return}
-  const valid:any[]=[],bad:string[]=[]
-  raw.cards.forEach((v:any,i:number)=>{const r=importSchema.shape.cards.element.safeParse(v);if(r.success)valid.push(r.data);else bad.push('Card '+(i+1)+': '+r.error.issues.map(x=>x.message).join(', '))})
-  if(!valid.length){setInvalid(bad);setError('No valid cards.');return}
-  const name=importSchema.shape.deck.safeParse(raw.deck??'Imported deck');if(!name.success){setError('Deck name is invalid.');return}
-  setInvalid(bad);setParsed({deck:name.data,cards:valid});setPreview(true)
- }
- async function doImport(){if(!supabase||!parsed)return;setBusy(true);setError('')
-  try{let d=decks.find(x=>x.name.toLowerCase()===parsed.deck.toLowerCase())
-   if(!d){const r=await supabase.from('decks').insert({user_id:uid,name:parsed.deck}).select('id,name').single();if(r.error)throw r.error;d={...r.data,cards:0,due:0}}
-   const known=cards.filter(c=>c.deck_id===d!.id)
-   const seen=new Set<string>()
-   const add=parsed.cards.filter((c:any)=>{const key=(c.type==='cloze'?c.text:(c.front+'|'+c.back)).trim().toLowerCase();const exists=known.some(old=>(old.card_type==='cloze'?old.cloze_text:(old.front+'|'+old.back))?.trim().toLowerCase()===key);if(exists||seen.has(key))return false;seen.add(key);return true})
-   const duplicateCount=parsed.cards.length-add.length
-   if(!add.length){setNotice('All valid cards already exist in this deck.');setPreview(false);return}
-   const ins=await supabase.from('cards').insert(add.map((c:any)=>({user_id:uid,deck_id:d!.id,card_type:c.type??'basic',front:c.type==='cloze'?null:c.front,back:c.type==='cloze'?null:c.back,cloze_text:c.type==='cloze'?c.text:null,tags:c.tags??[]}))).select('id')
-   if(ins.error)throw ins.error
-   const sched=await supabase.from('card_scheduling').insert((ins.data??[]).map(c=>{const s=newFsrsCard();return{card_id:c.id,user_id:uid,due_at:s.due.toISOString(),fsrs_state:s}}))
-   if(sched.error)throw sched.error
-   setPreview(false);setJson('');setNotice('Imported '+ins.data.length+' cards. Skipped '+duplicateCount+' duplicates and '+invalid.length+' invalid cards.');await refresh()
-  }catch(e:any){setError(e.message)}finally{setBusy(false)}
- }
- async function createDeck(){const name=window.prompt('Deck name');if(!name?.trim()||!supabase)return;const r=await supabase.from('decks').insert({user_id:uid,name:name.trim()});if(r.error)setError(r.error.message);else{await refresh();setNotice('Deck created.')}}
- function startStudy(d:Deck){const dueCards=cards.filter(c=>c.deck_id===d.id&&(!c.buried_until||Date.parse(c.buried_until)<=Date.now()));const dueAt=(c:CardRow)=>Date.parse(c.card_scheduling?.due_at??'1970-01-01T00:00:00Z');const state=(c:CardRow)=>Number(c.card_scheduling?.fsrs_state?.state??0);const learning=dueCards.filter(c=>state(c)===1||state(c)===3).sort((a,b)=>dueAt(a)-dueAt(b));const review=dueCards.filter(c=>state(c)===2).sort((a,b)=>dueAt(a)-dueAt(b));const fresh=dueCards.filter(c=>state(c)===0).sort((a,b)=>dueAt(a)-dueAt(b));let sessionQueue=[...learning,...review,...fresh];if(studyOrder==='deck')sessionQueue.sort((a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at));if(studyOrder==='random'){for(let i=sessionQueue.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[sessionQueue[i],sessionQueue[j]]=[sessionQueue[j],sessionQueue[i]]}}setActiveDeck(d);setQueue(sessionQueue);setSessionTotal(sessionQueue.length);setSessionReviewed(0);setSessionAgain(0);setSessionStarted(Date.now());setReviewHistory([]);setPreviewCard(null);setLastReview(null);setRevealed(false);setPage('Study')}
- async function grade(rating:Rating){const c=queue[0],savedState=c?.card_scheduling?.fsrs_state;if(!supabase||!c||!savedState)return;setBusy(true);try{
-  const previousState=savedState,now=new Date(),res=rateFsrsCard(getFsrsCard(savedState),rating,now),s=res.card
-  const state=['new','learning','review','relearning'][s.state]??'new'
-  const result=await supabase.rpc('record_card_review',{p_card_id:c.id,p_fsrs_state:s,p_due_at:s.due.toISOString(),p_stability:s.stability,p_difficulty:s.difficulty,p_elapsed_days:s.elapsed_days,p_scheduled_days:s.scheduled_days,p_reps:s.reps,p_lapses:s.lapses,p_learning_steps:s.learning_steps,p_state:state,p_rating:Number(rating),p_reviewed_at:now.toISOString()})
-  if(result.error)throw result.error
-  setLastReview({logId:String(result.data),card:c,previousState});setReviewHistory(h=>[...h,c]);setPreviewCard(null)
-  const rest=queue.slice(1);const seen=new Set(reviewHistory.map(x=>x.id));const firstPass=!seen.has(c.id);seen.add(c.id);const pct=rating===Rating.Again?returnPositions.again:rating===Rating.Hard?returnPositions.hard:rating===Rating.Good?returnPositions.good:returnPositions.easy;let insertAt=rest.length;if(firstPass){const target=Math.ceil(sessionTotal*pct/100);const needed=target-seen.size;if(needed<=0)insertAt=target>=sessionTotal?rest.length:0;else{let count=0;for(let i=0;i<rest.length;i++){if(!seen.has(rest[i].id)){count++;if(count>=needed){insertAt=i+1;break}}}}rest.splice(insertAt,0,c)}setQueue(rest);setSessionReviewed(n=>n+1);if(rating===Rating.Again)setSessionAgain(n=>n+1);setRevealed(false);await refresh()
- }catch(e:any){setError(e.message)}finally{setBusy(false)}}
- async function undoLastReview(){if(!supabase||!lastReview||busy)return;setBusy(true);try{const {error}=await supabase.rpc('undo_card_review',{p_log_id:lastReview.logId,p_card_id:lastReview.card.id,p_previous_state:lastReview.previousState});if(error)throw error;setQueue(q=>[lastReview.card,...q.filter(x=>x.id!==lastReview.card.id)]);setReviewHistory(h=>{const i=h.map(x=>x.id).lastIndexOf(lastReview.card.id);return i<0?h:h.filter((_,n)=>n!==i)});setSessionReviewed(n=>Math.max(0,n-1));setLastReview(null);setPreviewCard(null);setRevealed(false);await refresh();setNotice('ยกเลิกคะแนนล่าสุดและคืนกำหนดทบทวนแล้ว')}catch(e:any){setError(e.message)}finally{setBusy(false)}}
- async function toggleFlag(card:CardRow){if(!supabase||busy)return;const next=((card.flag??0)+1)%8;setBusy(true);try{const {error}=await supabase.from('cards').update({flag:next}).eq('id',card.id).eq('user_id',uid);if(error)throw error;setCards(cs=>cs.map(x=>x.id===card.id?{...x,flag:next}:x));setQueue(q=>q.map(x=>x.id===card.id?{...x,flag:next}:x));setPreviewCard(p=>p?.id===card.id?{...p,flag:next}:p);setNotice(next?'Flag updated.':'Flag removed.')}catch(e:any){setError(e.message)}finally{setBusy(false)}}
- async function buryCurrentCard(){const card=queue[0];if(!supabase||!card||busy)return;const until=new Date();until.setHours(24,0,0,0);setBusy(true);try{const {error}=await supabase.from('cards').update({buried_until:until.toISOString()}).eq('id',card.id).eq('user_id',uid);if(error)throw error;setCards(cs=>cs.map(x=>x.id===card.id?{...x,buried_until:until.toISOString()}:x));setQueue(q=>q.slice(1));setRevealed(false);setPreviewCard(null);setNotice('Card buried until tomorrow. FSRS schedule was not changed.');await refresh()}catch(e:any){setError(e.message)}finally{setBusy(false)}}
- async function unburyDeck(d:Deck){if(!supabase||busy)return;setBusy(true);try{const {error}=await supabase.from('cards').update({buried_until:null}).eq('deck_id',d.id).eq('user_id',uid).not('buried_until','is',null);if(error)throw error;await refresh();setNotice('All buried cards in this deck are available again.')}catch(e:any){setError(e.message)}finally{setBusy(false)}}
- async function saveStudyOrder(value:'fsrs'|'deck'|'random'){if(!supabase||!uid)return;const previous=studyOrder;setStudyOrder(value);const {error}=await supabase.from('profiles').upsert({id:uid,study_order:value});if(error){setStudyOrder(previous);setError(error.message)}else setNotice('บันทึกลำดับการ์ดแล้ว การตั้งค่านี้ใช้ร่วมกันทุกอุปกรณ์')}
- async function saveReturnPositions(next:typeof returnPositions){if(!supabase||!uid)return;const previous=returnPositions;setReturnPositions(next);const {error}=await supabase.from('profiles').upsert({id:uid,again_position_pct:next.again,hard_position_pct:next.hard,good_position_pct:next.good,easy_position_pct:next.easy});if(error){setReturnPositions(previous);setError(error.message)}else setNotice('บันทึกตำแหน่งการ์ดตามเปอร์เซ็นต์แล้ว')}
- async function linkEmail(){if(!supabase||!accountEmail.trim())return;setAccountBusy(true);setAccountMessage('');try{const {error}=await supabase.auth.updateUser({email:accountEmail.trim()},{emailRedirectTo:window.location.origin});if(error)throw error;setAccountMessage('ส่งอีเมลยืนยันแล้ว กรุณายืนยันอีเมลนี้ก่อนใช้งานบนอุปกรณ์อื่น')}catch(e:any){setAccountMessage(e.message)}finally{setAccountBusy(false)}}
- async function signInOnDevice(){if(!supabase||!accountEmail.trim())return;setAccountBusy(true);setAccountMessage('');try{const {error}=await supabase.auth.signInWithOtp({email:accountEmail.trim(),options:{emailRedirectTo:window.location.origin,shouldCreateUser:false}});if(error)throw error;setAccountMessage('ส่งลิงก์เข้าสู่ระบบแล้ว เปิดอีเมลนี้บนอุปกรณ์ที่ต้องการซิงก์')}catch(e:any){setAccountMessage(e.message)}finally{setAccountBusy(false)}}
- async function deleteDeck(d:Deck){if(!supabase||!window.confirm('ลบ Deck “'+d.name+'” และการ์ดทั้งหมดอย่างถาวร? การกระทำนี้ย้อนกลับไม่ได้'))return;setBusy(true);try{const {error}=await supabase.from('decks').delete().eq('id',d.id).eq('user_id',uid);if(error)throw error;if(activeDeck?.id===d.id){setActiveDeck(null);setQueue([])}await refresh();setNotice('ลบ Deck และข้อมูลที่เกี่ยวข้องถาวรแล้ว')}catch(e:any){setError(e.message)}finally{setBusy(false)}}
- async function deleteCurrentCard(){const c=queue[0];if(!supabase||!c||!window.confirm('ลบการ์ดนี้อย่างถาวร รวมถึงตารางทบทวนและประวัติทั้งหมด?'))return;setBusy(true);try{const {error}=await supabase.from('cards').delete().eq('id',c.id).eq('user_id',uid);if(error)throw error;setQueue(q=>q.slice(1));setRevealed(false);await refresh();setNotice('ลบการ์ดถาวรแล้ว')}catch(e:any){setError(e.message)}finally{setBusy(false)}}
- function backup(){const blob=new Blob([JSON.stringify({format:'amplicard-backup-v1',exportedAt:new Date().toISOString(),decks,cards,reviewLogs:logs},null,2)],{type:'application/json'});const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='amplicard-backup.json';a.click();URL.revokeObjectURL(url)}
- if(!ready)return <div className="loading-screen"><div className="brand-mark"><Leaf/></div><strong>Preparing your study space…</strong></div>
- if(authError)return <div className="loading-screen"><div className="auth-error"><AlertCircle size={28}/><h2>Sign in to Amplicard</h2><p>{authError}</p><input className="account-input" type="email" value={accountEmail} onChange={e=>setAccountEmail(e.target.value)} placeholder="Email linked to your account"/><button className="primary-button" disabled={!accountEmail.trim()||accountBusy} onClick={signInOnDevice}><Mail size={15}/> Send sign-in link</button>{accountMessage&&<p className="account-message">{accountMessage}</p>}<button className="sample-button" onClick={()=>location.reload()}>Try again</button></div></div>
- return <div className="app-shell">
-  <aside className="sidebar"><div className="brand"><span className="brand-mark"><Leaf size={23}/></span><span>Amplicard</span></div><div className="side-label">COLLECTION</div><nav>{nav.map(n=><button key={n.label} className={page===n.label?'nav-item active':'nav-item'} onClick={()=>setPage(n.label)}><n.icon size={19}/><span>{n.label}</span>{n.label==='Study'&&<span className="nav-count">{due}</span>}</button>)}</nav><div className="sidebar-bottom"><div className="side-label">WORKSPACE</div><div className="sidebar-note"><div className="note-art"><Sprout size={30}/></div><strong>A simple space for daily reviews.</strong><p>Keep your cards organized and review what is due.</p></div><div className="theme-toggle"><Leaf size={18}/> Forest · Sage</div></div><div className="profile"><div className="avatar">A</div><div><strong>Personal workspace</strong><span>Personal account</span></div></div></aside>
-  <main className="main-area"><header className="topbar"><div className="searchbox"><Search size={18}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search decks..."/></div><div className="top-actions"><span className="sync-status"><i/> {isAnonymous?'Cloud saved · this device':'Cloud sync ready'}</span><button className="icon-button" onClick={()=>setPage('Settings')}><Settings size={18}/></button></div></header>
-   {notice&&<div className="notice"><CheckCircle2 size={17}/>{notice}<button onClick={()=>setNotice('')}><X size={15}/></button></div>}{error&&<div className="error-banner"><AlertCircle size={16}/>{error}<button onClick={()=>setError('')}><X size={15}/></button></div>}
-   {page==='Dashboard'&&<div className="page-content"><div className="page-heading"><div><div className="eyebrow">OVERVIEW</div><h1>Overview</h1><p>A summary of your decks and review progress.</p></div><button className="primary-button" onClick={()=>{const d=decks.find(x=>x.due>0);if(d)startStudy(d);else setPage('Library')}}><Play size={16}/> Start studying <ArrowRight size={16}/></button></div><section className="stats-grid"><Stat icon={Clock3} label="Due today" value={''+due} foot="Cards ready to review" tone="sage"/><Stat icon={CheckCircle2} label="Reviewed today" value={''+todayCount} foot="Completed reviews" tone="green"/><Stat icon={Library} label="Total cards" value={''+cards.length} foot={decks.length+' active decks'} tone="sand"/><Stat icon={Flame} label="Total reviews" value={''+logs.length} foot="All-time activity" tone="clay"/></section><div className="content-grid"><section className="panel deck-panel"><div className="panel-heading"><div><span className="panel-icon"><BookOpen size={19}/></span><h2>Your decks</h2></div><button className="text-button" onClick={()=>setPage('Library')}>View library <ArrowRight size={15}/></button></div><div className="deck-list">{filtered.map(d=><DeckRow key={d.id} deck={d} onClick={()=>startStudy(d)}/>) }{!filtered.length&&<div className="empty-state"><Sprout size={25}/><p>No decks yet. Import your first cards.</p></div>}</div><button className="add-deck" onClick={createDeck}><Plus size={16}/> Create a deck</button></section><section className="panel import-panel"><div className="panel-heading"><div><span className="panel-icon"><Sparkles size={19}/></span><h2>Import cards</h2><span className="ready-pill">Basic + Cloze</span></div></div><p className="panel-description">Paste flashcards in JSON format, then check them before importing.</p><textarea className="json-input" value={json} onChange={e=>setJson(e.target.value)} placeholder={'Paste flashcard JSON here...\n{ "deck": "Biology", "cards": [...] }'}/><div className="import-actions"><button className="sample-button" onClick={()=>setJson(sample)}>Load sample</button><button className="primary-button" disabled={!json.trim()} onClick={validate}>Validate & preview <ArrowRight size={16}/></button></div><div className="import-foot"><Check size={14}/> Duplicate detection · Validation · Preview</div></section></div><div className="content-grid lower-grid"><section className="panel chart-panel"><div className="panel-heading"><div><span className="panel-icon"><Activity size={19}/></span><h2>Study activity</h2></div><span className="period-label">Last 30 days</span></div><p className="panel-description">Your actual review history</p><div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><BarChart data={chart}><CartesianGrid vertical={false} stroke="#e9e8dc" strokeDasharray="3 4"/><XAxis dataKey="day" interval={5} axisLine={false} tickLine={false}/><Tooltip/><Bar dataKey="cards" fill="#6e8b68" radius={[5,5,0,0]}/></BarChart></ResponsiveContainer></div></section><section className="panel activity-panel"><div className="panel-heading"><h2>Quick actions</h2></div><Quick icon={CloudUpload} title="Import flashcards" onClick={()=>setPage('Import')}/><Quick icon={Library} title="Manage decks" onClick={()=>setPage('Library')}/><Quick icon={Download} title="Export backup" onClick={backup}/></section></div></div>}
-   {page==='Library'&&<div className="page-content"><div className="page-heading"><div><div className="eyebrow">COLLECTION</div><h1>Decks</h1><p>Browse and manage your decks.</p></div><button className="primary-button" onClick={createDeck}><Plus size={16}/> New deck</button></div><section className="library-grid">{filtered.map(d=><div className="library-card" key={d.id}><div className="deck-art sage"><BookOpen size={27}/></div><h3>{d.name}</h3><p>{d.cards} cards · {d.due} due now</p><div className="progress-track"><span style={{width:(d.cards?100-Math.round(d.due/d.cards*100):0)+'%'}}/></div><div className="library-card-foot"><span>{d.cards?100-Math.round(d.due/d.cards*100):0}% not due</span><div className="deck-actions">{cards.some(x=>x.deck_id===d.id&&x.buried_until&&Date.parse(x.buried_until)>Date.now())&&<button className="sample-button unbury-button" onClick={()=>unburyDeck(d)} disabled={busy}>Unbury</button>}<button className="delete-deck" onClick={()=>deleteDeck(d)} aria-label={'Delete '+d.name} title="Delete deck"><Trash2 size={16}/></button><button className="small-study" onClick={()=>startStudy(d)}>Study <ArrowRight size={14}/></button></div></div></div>)}</section></div>}
-   {page==='Import'&&<div className="page-content"><div className="page-heading"><div><div className="eyebrow">ADD TO YOUR LIBRARY</div><h1>Import flashcards</h1><p>Paste structured JSON from your AI-generated study notes.</p></div></div><section className="panel import-page-panel"><div className="import-guide"><Sparkles size={22}/><div><strong>Import from JSON</strong><p>Add a deck name and cards array. Basic and Cloze cards are supported.</p></div></div><textarea className="json-input large" value={json} onChange={e=>setJson(e.target.value)} placeholder={sample}/><div className="import-actions"><button className="sample-button" onClick={()=>setJson(sample)}>Load sample JSON</button><button className="primary-button" disabled={!json.trim()} onClick={validate}>Validate & preview <ArrowRight size={16}/></button></div></section></div>}
-   {page==='Study'&&<div className="page-content"><div className="page-heading"><div><div className="eyebrow">STUDY</div><h1>{activeDeck?.name??'Choose a deck'}</h1><p>{activeDeck?queue.length+' cards remaining':'Select a deck to begin reviewing.'}</p></div><button className="sample-button" onClick={()=>{setActiveDeck(null);setPage('Library')}}><ArrowLeft size={15}/> Back to decks</button></div>{!activeDeck&&<section className="study-chooser">{decks.map(d=><DeckRow key={d.id} deck={d} onClick={()=>startStudy(d)}/>)}</section>}{activeDeck&&queue.length===0&&<section className="panel session-complete session-finish"><div className="finish-mark"><CheckCircle2 size={30}/></div><span className="eyebrow">SESSION SUMMARY</span><h2>{sessionTotal===0?'Nothing due right now':'You are done for now.'}</h2><p>{sessionTotal===0?'This deck has no cards scheduled for this session.':'A focused session completed. Your next reviews are scheduled automatically.'}</p><div className="finish-stats"><div><strong>{sessionReviewed}</strong><span>Reviewed</span></div><div><strong>{sessionAgain}</strong><span>Again</span></div><div><strong>{Math.max(0,Math.round((Date.now()-sessionStarted)/60000))}m</strong><span>Time spent</span></div></div><button className="primary-button" onClick={()=>{setActiveDeck(null);setPage('Dashboard')}}>Back to dashboard</button></section>}{activeDeck&&queue[0]&&<section className="study-stage"><div className="study-progress"><span>{new Set(reviewHistory.map(c=>c.id)).size} / {sessionTotal}</span><div><i style={{width:(sessionTotal?(new Set(reviewHistory.map(c=>c.id)).size/sessionTotal*100):0)+'%'}}/></div><span>{queue.length} left</span></div><div className="study-navigation"><button className="sample-button" disabled={!reviewHistory.length||busy} onClick={()=>{setPreviewCard(reviewHistory[reviewHistory.length-1]);setRevealed(true)}}><ArrowLeft size={14}/> Previous</button><span>{previewCard?'Viewing previous card':'Current card'}</span><button className="sample-button" disabled={!previewCard} onClick={()=>{setPreviewCard(null);setRevealed(false)}}>Next <ArrowRight size={14}/></button>{lastReview&&<button className="sample-button undo-review" disabled={busy} onClick={undoLastReview}>Undo rating</button>}</div><div className={'flashcard study-card-enter '+(revealed?'is-revealed':'')} key={(previewCard??queue[0]).id}><span className="card-type">{(previewCard??queue[0]).card_type==='cloze'?'CLOZE':'QUESTION'}</span><div className="flashcard-content">{(previewCard??queue[0]).card_type==='cloze'?(previewCard??queue[0]).cloze_text?.replace(/\{\{c\d+::(.*?)\}\}/g,revealed?'$1':'＿＿＿＿'):(previewCard??queue[0]).front}</div>{revealed&&<div className="answer-block"><span>ANSWER</span><p>{(previewCard??queue[0]).card_type==='cloze'?'Hidden text revealed above.':(previewCard??queue[0]).back}</p></div>}<div className="flashcard-bottom">{previewCard?<p className="study-hint">Previous card · read-only preview. Use Next to return to the current queue.</p>:!revealed?<button className="primary-button reveal-button" onClick={()=>setRevealed(true)}>Show answer <ArrowRight size={16}/></button>:<div className="rating-row"><span>How well did you remember?</span><div>{[{label:'Again',v:Rating.Again,cl:'again',hint:returnPositions.again+'% of deck',pct:returnPositions.again},{label:'Hard',v:Rating.Hard,cl:'hard',hint:returnPositions.hard+'% of deck',pct:returnPositions.hard},{label:'Good',v:Rating.Good,cl:'good',hint:returnPositions.good+'% of deck',pct:returnPositions.good},{label:'Easy',v:Rating.Easy,cl:'easy',hint:returnPositions.easy+'% of deck',pct:returnPositions.easy}].map(x=><button key={x.label} className={'rating-button '+x.cl} disabled={busy||!!previewCard} onClick={()=>grade(x.v)} aria-label={x.label+' · returns at '+x.pct+'% of deck'}><strong>{x.label}</strong><small>{x.hint}</small><kbd>{['Again','Hard','Good','Easy'].indexOf(x.label)+1}</kbd></button>)}</div></div>}</div></div><div className="study-card-actions"><div className="study-card-tools"><button className={'sample-button study-tool flag-'+((queue[0]?.flag)||0)} onClick={()=>toggleFlag(queue[0])} disabled={busy||!!previewCard} title="Cycle flag color"><Flag size={15}/>{queue[0]?.flag?'Flag '+queue[0].flag:'Flag'}</button><button className="sample-button study-tool" onClick={buryCurrentCard} disabled={busy||!!previewCard}><CalendarClock size={15}/> Bury until tomorrow</button></div><p className="study-hint">ปุ่มคะแนนกำหนดตำแหน่งที่การ์ดจะกลับมาในคิว ส่วน FSRS ยังคำนวณกำหนดทบทวนครั้งถัดไปให้อัตโนมัติ</p><button className="delete-card" onClick={deleteCurrentCard} disabled={busy}><Trash2 size={14}/> Delete card</button></div></section>}</div>}
-   {page==='Statistics'&&<div className="page-content"><div className="page-heading"><div><div className="eyebrow">STATISTICS</div><h1>Statistics</h1><p>Calculated from your saved review history.</p></div></div><section className="stats-grid"><Stat icon={CheckCircle2} label="Reviews today" value={''+todayCount} foot="Today" tone="green"/><Stat icon={Activity} label="Total reviews" value={''+logs.length} foot="All-time" tone="sage"/><Stat icon={Library} label="Cards" value={''+cards.length} foot="Across decks" tone="sand"/><Stat icon={Brain} label="Decks" value={''+decks.length} foot="Your collection" tone="clay"/></section><section className="panel chart-panel"><h2>Reviews in the last 30 days</h2><div className="chart-wrap tall"><ResponsiveContainer width="100%" height="100%"><BarChart data={chart}><CartesianGrid vertical={false} stroke="#e9e8dc" strokeDasharray="3 4"/><XAxis dataKey="day" interval={3}/><Tooltip/><Bar dataKey="cards" fill="#6e8b68" radius={[5,5,0,0]}/></BarChart></ResponsiveContainer></div></section></div>}
-   {page==='Settings'&&<div className="page-content"><div className="page-heading"><div><div className="eyebrow">PREFERENCES</div><h1>Settings & backup</h1><p>Keep a copy of your study data.</p></div></div><section className="panel setting-card"><Brain size={25}/><h2>Study card order</h2><p>เลือกลำดับการ์ดเมื่อเริ่มเรียน การตั้งค่านี้จะถูกบันทึกในบัญชีและใช้ร่วมกันทุกอุปกรณ์</p><div className="study-order-options"><label><input type="radio" name="study-order" checked={studyOrder==='fsrs'} onChange={()=>void saveStudyOrder('fsrs')}/><span><strong>FSRS priority</strong><small>Learning และ Relearning ก่อน ตามด้วย Review และ New</small></span></label><label><input type="radio" name="study-order" checked={studyOrder==='deck'} onChange={()=>void saveStudyOrder('deck')}/><span><strong>Deck order</strong><small>เรียงตามลำดับที่เพิ่มการ์ดเข้ามา</small></span></label><label><input type="radio" name="study-order" checked={studyOrder==='random'} onChange={()=>void saveStudyOrder('random')}/><span><strong>Shuffle</strong><small>สุ่มลำดับการ์ดใหม่ทุกครั้งที่เริ่มเรียน</small></span></label></div></section><section className="panel setting-card"><Brain size={25}/><h2>Card return position</h2><p>กำหนดว่าการ์ดที่ตอบแล้วจะกลับมาอยู่ตรงไหนในคิว โดยคิดจากเปอร์เซ็นต์ของการ์ดทั้งหมดใน Deck (ใช้กับรอบเรียนปัจจุบัน)</p><div className="return-position-grid">{([{key:'again',label:'Again'},{key:'hard',label:'Hard'},{key:'good',label:'Good'},{key:'easy',label:'Easy'}] as const).map(x=><label key={x.key}><span><strong>{x.label}</strong><b>{returnPositions[x.key]}%</b></span><input type="range" min="0" max="100" step="5" value={returnPositions[x.key]} onChange={e=>void saveReturnPositions({...returnPositions,[x.key]:Number(e.target.value)})}/><small>{x.key==='again'?'กลับมาเร็ว':x.key==='hard'?'เว้นการ์ดจำนวนหนึ่ง':x.key==='good'?'กลับมาช่วงท้าย':'กลับมาท้าย Deck'}</small></label>)}</div><p className="setting-note">ค่าเริ่มต้น: Again 10% · Hard 30% · Good 60% · Easy 100% การ์ดจะกลับมาอีกครั้งเพียงหนึ่งรอบต่อการ์ดในแต่ละ Session</p></section><section className="panel setting-card account-card"><Smartphone size={25}/><h2>Sync across devices</h2><p>{isAnonymous?'บัญชีนี้ยังเป็น Anonymous และยังไม่สามารถเปิดข้อมูลเดิมบนโทรศัพท์ได้ ให้เชื่อมอีเมลเพื่อรักษา Deck และ Progress เดิมไว้':'บัญชีนี้เชื่อมกับอีเมลแล้ว สามารถใช้ลิงก์เข้าสู่ระบบบนอุปกรณ์อื่นได้'}</p><label className="field-label">Email address</label><input className="account-input" type="email" value={accountEmail} onChange={e=>setAccountEmail(e.target.value)} placeholder="you@example.com"/><div className="account-actions">{isAnonymous&&<button className="primary-button" disabled={!accountEmail.trim()||accountBusy} onClick={linkEmail}><Mail size={15}/> Link this account</button>}<button className="sample-button" disabled={!accountEmail.trim()||accountBusy} onClick={signInOnDevice}><Mail size={15}/> Sign in to existing account</button></div>{accountMessage&&<p className="account-message">{accountMessage}</p>}<p className="warning-note">สำคัญ: ให้ Link this account บนอุปกรณ์ที่มีการ์ดเดิมก่อน แล้วค่อย Sign in to existing account บนโทรศัพท์ด้วยอีเมลเดียวกัน อย่ากด Sign in to existing account บนอุปกรณ์ต้นฉบับเพื่อสลับไปบัญชีอื่น เพราะข้อมูลคนละบัญชียังไม่ถูกรวมกัน</p></section><section className="panel setting-card"><Download size={25}/><h2>Export backup</h2><p>Download decks, cards and scheduling state as JSON.</p><button className="primary-button" onClick={backup}>Export backup <Download size={15}/></button><p className="warning-note">This is an anonymous workspace tied to this browser. Clearing browser data or signing out can make the cloud data inaccessible. Export backups regularly.</p></section></div>}
-  </main>
-  {preview&&parsed&&<div className="modal-backdrop" onClick={()=>setPreview(false)}><section className="preview-modal" onClick={e=>e.stopPropagation()}><div className="modal-heading"><div><span className="eyebrow">IMPORT PREVIEW</span><h2>{parsed.deck}</h2><p>{parsed.cards.length} valid · {invalid.length} invalid</p></div><button className="icon-button" onClick={()=>setPreview(false)}><X size={19}/></button></div>{invalid.length>0&&<div className="invalid-list"><strong><AlertCircle size={15}/> Invalid cards — excluded</strong>{invalid.map((x,i)=><p key={i}>{x}</p>)}</div>}<div className="preview-list">{parsed.cards.slice(0,8).map((c:any,i:number)=><div className="preview-card" key={i}><span>{i+1}</span><div><strong>{c.type==='cloze'?'Cloze deletion':c.front}</strong><p>{c.type==='cloze'?c.text:c.back}</p></div><CheckCircle2 size={17}/></div>)}</div><div className="modal-actions"><button className="sample-button" onClick={()=>setPreview(false)}>Back to edit</button><button className="primary-button" disabled={busy} onClick={doImport}>Import {parsed.cards.length} valid cards <ArrowRight size={16}/></button></div></section></div>}
- </div>
+import { useEffect, useMemo, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import {
+  parseCardsMarkdownDetailed,
+  parseExamMarkdown,
+} from "./lib/markdown-import.mjs";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import {
+  BookOpen,
+  Layers,
+  ClipboardCheck,
+  Route,
+  CalendarDays,
+  ChartNoAxesCombined,
+  Settings,
+  Check,
+  Plus,
+  Upload,
+  Download,
+  Trash2,
+  Play,
+  Pause,
+  RotateCcw,
+  Search,
+  Sun,
+  Moon,
+  ArrowLeft,
+  X,
+  Eye,
+  Pencil,
+  Target,
+} from "lucide-react";
+import "katex/dist/katex.min.css";
+import "./App.css";
+import StudyPlan from "./components/StudyPlan";
+import CloudSync from "./components/CloudSync";
+const id = () => crypto.randomUUID(),
+  dateKey = (d = new Date()) =>
+    [
+      d.getFullYear(),
+      String(d.getMonth() + 1).padStart(2, "0"),
+      String(d.getDate()).padStart(2, "0"),
+    ].join("-"),
+  today = () => dateKey(),
+  blank = {
+    schemaVersion: 5,
+    subjects: [],
+    resources: [],
+    decks: [],
+    cards: [],
+    exams: [],
+    tasks: [],
+    topics: [],
+    events: [],
+    attempts: [],
+    mistakes: [],
+    activeExam: null,
+    reviewLogs: [],
+    dailyGoal: { cards: 20, focusMinutes: 25, tasks: 3 },
+  };
+const samples: Record<string, string> = {
+  resource: "# Resource title\n\n## Topic\n\nPaste learning material here.",
+  cards:
+    "Q: What is active recall?\nA: Retrieving information from memory.\n\n---\n\nQ: What is SRS?\nA: Spaced repetition system.",
+  exam: "# Exam title\n\n## Question 1\nType: MCQ\nQ: What is active recall?\nA) Passive reading\nB) Retrieving information from memory\nC) Highlighting\nD) Copying\nAnswer: B\nExplanation: Active recall means retrieval.\n\n---\n\n## Question 2\nType: True/False\nQ: Spaced repetition schedules reviews.\nA) True\nB) False\nAnswer: A\nExplanation: It spaces reviews over time.",
+};
+const nav = [
+  ["Today", Check],
+  ["Library", BookOpen],
+  ["Flashcards", Layers],
+  ["Exams", ClipboardCheck],
+  ["Learning Path", Route],
+  ["Planner", CalendarDays],
+  ["Analytics", ChartNoAxesCombined],
+  ["Study Plan", Target],
+] as const;
+function nextTaskDate(date, repeat) {
+  const next = new Date(date + "T00:00:00");
+  if (repeat === "daily") next.setDate(next.getDate() + 1);
+  else if (repeat === "weekly") next.setDate(next.getDate() + 7);
+  else if (repeat === "monthly") next.setMonth(next.getMonth() + 1);
+  return dateKey(next);
 }
-function Stat({icon:Icon,label,value,foot,tone}:{icon:any;label:string;value:string;foot:string;tone:string}){return <div className="stat-card"><div className="stat-top"><span className={'stat-icon '+tone}><Icon size={18}/></span><span>{label}</span></div><strong className="stat-value">{value}</strong><span className="stat-foot">{foot}</span></div>}
-function DeckRow({deck,onClick}:{deck:Deck;onClick:()=>void}){return <button className="deck-row" onClick={onClick}><span className="deck-icon sage"><BookOpen size={22}/></span><span className="deck-meta"><strong>{deck.name}</strong><small>{deck.cards} cards <i/> {deck.due} due now</small></span><span className="row-progress"><i style={{width:(deck.cards?100-Math.round(deck.due/deck.cards*100):0)+'%'}}/></span><strong className="progress-number">{deck.cards?100-Math.round(deck.due/deck.cards*100):0}%</strong><ArrowRight className="row-arrow" size={16}/></button>}
-function Quick({icon:Icon,title,onClick}:{icon:any;title:string;onClick:()=>void}){return <button className="quick-action" onClick={onClick}><span><Icon size={18}/></span><div><strong>{title}</strong></div><ArrowRight size={15}/></button>}
+function headingSlug(value) {
+  return String(value ?? "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^\p{L}\p{N}\s-]/gu, "")
+    .replace(/\s+/g, "-");
+}
+function download(name, s) {
+  const u = URL.createObjectURL(new Blob([s], { type: "text/markdown" })),
+    a = document.createElement("a");
+  a.href = u;
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(u);
+}
+function parseCards(s) {
+  const parsed = parseCardsMarkdownDetailed(s);
+  return {
+    cards: parsed.cards.map((card) => ({ q: card.question, a: card.answer })),
+    errors: parsed.errors.map((error) => error.message),
+  };
+}
+function parseExam(s, subject) {
+  return parseExamMarkdown(s, subject, id);
+}
+export default function App() {
+  const [db, S] = useState<any>(() => {
+      try {
+        const d = JSON.parse(localStorage.getItem("studyhub.v4") || "null");
+        return d?.subjects
+          ? {
+              ...blank,
+              ...d,
+              reviewLogs: d.reviewLogs || [],
+              mistakes: d.mistakes || [],
+              dailyGoal: { ...blank.dailyGoal, ...(d.dailyGoal || {}) },
+            }
+          : blank;
+      } catch {
+        return blank;
+      }
+    }),
+    [page, P] = useState("Today"),
+    [modal, M] = useState(""),
+    [form, F] = useState<any>({}),
+    [kind, K] = useState("exam"),
+    [md, MD] = useState(""),
+    [name, N] = useState(""),
+    [subject, Sub] = useState(""),
+    [deck, Deck] = useState(""),
+    [preview, Preview] = useState(false),
+    [importMode, ImportMode] = useState("append"),
+    [importTags, ImportTags] = useState(""),
+    [plannerMonth, PlannerMonth] = useState(() => {
+      const now = new Date();
+      return new Date(now.getFullYear(), now.getMonth(), 1);
+    }),
+    [plannerDate, PlannerDate] = useState(today()),
+    [examTab, ExamTab] = useState("sets"),
+    [restoreText, RestoreText] = useState(""),
+    [undoDb, UndoDb] = useState<any>(null),
+    [showReviewHistory, ShowReviewHistory] = useState(false),
+    [resourceEditorPreview, ResourceEditorPreview] = useState(false),
+    [selectedResources, SelectedResources] = useState<string[]>([]),
+    [selectedCards, SelectedCards] = useState<string[]>([]),
+    [query, Q] = useState(""),
+    [resource, R] = useState(null),
+    [queue, Queue] = useState<any[]>([]),
+    [qi, QI] = useState(0),
+    [reveal, Reveal] = useState(false),
+    [reviewConfidence, ReviewConfidence] = useState(""),
+    [exam, Exam] = useState<any[]>([]),
+    [answers, A] = useState<Record<string, string>>({}),
+    [confidenceAnswers, ConfidenceAnswers] = useState<Record<string, string>>(
+      {},
+    ),
+    [ei, EI] = useState(0),
+    [done, Done] = useState(false),
+    [examId, EID] = useState(""),
+    [examSeconds, ExamSeconds] = useState(0),
+    [examRunning, ExamRunning] = useState(false),
+    [range, Range] = useState(365),
+    [filter, Filter] = useState("all"),
+    [timer, Timer] = useState(1500),
+    [focusSubject, FocusSubject] = useState(""),
+    [running, Running] = useState(false),
+    [dark, Dark] = useState(false),
+    [toast, Toast] = useState("");
+  const file = useRef<HTMLInputElement | null>(null);
+  const searchInput = useRef<HTMLInputElement | null>(null);
+  const backupFile = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    try {
+      localStorage.setItem("studyhub.v4", JSON.stringify(db));
+    } catch {
+      Toast("Local storage is full. Export a backup and remove unused data.");
+    }
+  }, [db]);
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  }, [dark]);
+  useEffect(() => {
+    const handleShortcut = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        searchInput.current?.focus();
+      } else if (event.key === "Escape") {
+        if (modal) M("");
+        else if (query) Q("");
+      } else if (event.altKey && /^[1-8]$/.test(event.key)) {
+        const target = nav[Number(event.key) - 1]?.[0];
+        if (target) {
+          P(target);
+          R(null);
+        }
+      }
+    };
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, [modal, query]);
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(() => Timer((x) => Math.max(0, x - 1)), 1000);
+    return () => clearInterval(t);
+  }, [running]);
+  useEffect(() => {
+    if (running && timer === 0) {
+      Running(false);
+      S((d) => ({
+        ...d,
+        events: [
+          {
+            id: id(),
+            date: today(),
+            type: "focus",
+            label: "Focus session",
+            amount: 25,
+            subject: focusSubject,
+          },
+          ...d.events,
+        ],
+      }));
+      notify("Focus completed");
+    }
+  }, [timer, running]);
+  function notify(s) {
+    Toast(s);
+    setTimeout(() => Toast(""), 2200);
+  }
+  useEffect(() => {
+    if (!undoDb) return;
+    const timer = setTimeout(() => UndoDb(null), 8000);
+    return () => clearTimeout(timer);
+  }, [undoDb]);
+  const subjectName = (s) =>
+      db.subjects.find((x) => x.id === s)?.name || "Unassigned",
+    due = db.cards.filter((c) => !c.suspended && c.due <= today()),
+    todayReviews = db.reviewLogs.filter((x) => x.date === today()).length,
+    todayFocus = db.events
+      .filter((x) => x.date === today() && x.type === "focus")
+      .reduce((n, x) => n + (x.amount || 0), 0),
+    todayTasks = db.tasks.filter((x) => x.date === today() && x.done).length,
+    log = (type, label) =>
+      S((d) => ({
+        ...d,
+        events: [
+          { id: id(), date: today(), type, label, amount: 1 },
+          ...d.events,
+        ],
+      }));
+  const importFile = async (f) => {
+    if (!f) return;
+    if (!/\.md$/i.test(f.name)) return notify("Only .md files");
+    MD(await f.text());
+    N(f.name.replace(/\.md$/i, ""));
+  };
+  const doImport = () => {
+    const tags = importTags
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
+    if (!md.trim()) return notify("Paste or choose a Markdown file first");
+    if (kind === "cards") {
+      const parsed = parseCards(md);
+      if (parsed.errors.length) return notify(parsed.errors[0]);
+      const deckId = deck || id();
+      const currentDeckCards = db.cards.filter((x) => x.deck === deckId);
+      const existingKeys = new Set(
+        currentDeckCards.map((x) =>
+          x.q.trim().toLowerCase().replace(/\s+/g, " "),
+        ),
+      );
+      const seen = new Set();
+      const incoming = parsed.cards.filter((x) => {
+        const key = x.q.trim().toLowerCase().replace(/\s+/g, " ");
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return importMode === "append" || !existingKeys.has(key);
+      });
+      S((d) => {
+        const baseCards =
+          importMode === "replace"
+            ? d.cards.filter((x) => x.deck !== deckId)
+            : d.cards;
+        const nextCards =
+          importMode === "skip"
+            ? incoming.filter(
+                (x) =>
+                  !existingKeys.has(
+                    x.q.trim().toLowerCase().replace(/\s+/g, " "),
+                  ),
+              )
+            : incoming;
+        return {
+          ...d,
+          decks: d.decks.some((x) => x.id === deckId)
+            ? d.decks.map((x) =>
+                x.id === deckId
+                  ? { ...x, tags: [...new Set([...(x.tags || []), ...tags])] }
+                  : x,
+              )
+            : [
+                ...d.decks,
+                { id: deckId, name: name || "Imported deck", subject, tags },
+              ],
+          cards: [
+            ...baseCards,
+            ...nextCards.map((c) => ({
+              id: id(),
+              deck: deckId,
+              ...c,
+              tags,
+              due: today(),
+              interval: 0,
+              ease: 2.5,
+              reps: 0,
+              suspended: false,
+            })),
+          ],
+        };
+      });
+      notify(`Imported ${incoming.length} cards`);
+    } else if (kind === "exam") {
+      const parsed = parseExam(md, subject);
+      if (parsed.errors.length) return notify(parsed.errors[0]);
+      if (!parsed.questions.length) return notify("No questions found");
+      const title = name || parsed.title;
+      const existing = db.exams.find(
+        (x) =>
+          x.title.toLowerCase() === title.toLowerCase() &&
+          x.subject === subject,
+      );
+      const existingQuestions =
+        existing?.questions ||
+        db.exams
+          .filter((x) => x.subject === subject)
+          .flatMap((x) => x.questions);
+      const uniqueQuestions = parsed.questions.filter(
+        (q) =>
+          !existingQuestions.some(
+            (old) =>
+              old.q.trim().toLowerCase().replace(/\s+/g, " ") ===
+              q.q.trim().toLowerCase().replace(/\s+/g, " "),
+          ),
+      );
+      const importQuestions =
+        importMode === "skip" ? uniqueQuestions : parsed.questions;
+      S((d) => ({
+        ...d,
+        exams:
+          importMode === "replace" && existing
+            ? d.exams.map((x) =>
+                x.id === existing.id
+                  ? {
+                      ...x,
+                      questions: importQuestions.map((q) => ({
+                        ...q,
+                        tags,
+                        topicId: q.topicId || "",
+                      })),
+                      tags,
+                    }
+                  : x,
+              )
+            : [
+                ...d.exams,
+                {
+                  id: id(),
+                  title,
+                  subject,
+                  tags,
+                  questions: importQuestions.map((q) => ({
+                    ...q,
+                    tags,
+                    topicId: "",
+                  })),
+                },
+              ],
+      }));
+      notify(
+        `Imported ${importQuestions.length} questions${uniqueQuestions.length < parsed.questions.length ? ` · skipped ${parsed.questions.length - uniqueQuestions.length} duplicates` : ""}`,
+      );
+    } else {
+      const title = name || (md.match(/^#\s+(.+)$/m) || [])[1] || "Resource";
+      const existing = db.resources.find(
+        (x) =>
+          x.title.toLowerCase() === title.toLowerCase() &&
+          x.subject === subject,
+      );
+      S((d) => ({
+        ...d,
+        resources:
+          importMode === "replace" && existing
+            ? d.resources.map((x) =>
+                x.id === existing.id ? { ...x, title, subject, md, tags } : x,
+              )
+            : importMode === "skip" && existing
+              ? d.resources
+              : [{ id: id(), title, subject, md, tags }, ...d.resources],
+      }));
+      notify(
+        importMode === "replace" && existing
+          ? "Resource replaced"
+          : "Resource imported",
+      );
+    }
+    M("");
+    MD("");
+    Preview(false);
+    ImportMode("append");
+    ImportTags("");
+  };
+  const review = (list) => {
+    if (!list.length) return notify("No cards due");
+    Queue(list);
+    QI(0);
+    Reveal(false);
+    ReviewConfidence("");
+    P("Flashcards");
+  };
+  const rate = (r) => {
+    const c = queue[qi];
+    let n = c.interval || 0,
+      e = c.ease || 2.5,
+      reps = c.reps || 0;
+    if (r === "again") {
+      n = 1;
+      reps = 0;
+      e = Math.max(1.3, e - 0.2);
+    } else if (r === "hard") {
+      n = Math.max(1, Math.round((n || 1) * 1.2));
+      e = Math.max(1.3, e - 0.15);
+      reps++;
+    } else if (r === "good") {
+      n = n === 0 ? 1 : n === 1 ? 3 : Math.round(n * e);
+      reps++;
+    } else {
+      n = n === 0 ? 4 : Math.max(4, Math.round(n * e * 1.3));
+      reps++;
+      e = Math.min(3.2, e + 0.15);
+    }
+    const d = new Date();
+    d.setDate(d.getDate() + n);
+    S((x) => ({
+      ...x,
+      cards: x.cards.map((y) =>
+        y.id === c.id
+          ? { ...y, interval: n, ease: e, reps, due: dateKey(d) }
+          : y,
+      ),
+      reviewLogs: [
+        {
+          id: id(),
+          cardId: c.id,
+          deckId: c.deck,
+          date: today(),
+          rating: r,
+          previousInterval: c.interval || 0,
+          interval: n,
+          ease: e,
+          confidence: reviewConfidence || null,
+        },
+        ...(x.reviewLogs || []),
+      ],
+      events: [
+        {
+          id: id(),
+          date: today(),
+          type: "review",
+          label: "Flashcard review",
+          amount: 1,
+        },
+        ...x.events,
+      ],
+    }));
+    if (qi + 1 < queue.length) {
+      QI((q) => q + 1);
+      Reveal(false);
+      ReviewConfidence("");
+    } else {
+      Queue([]);
+      notify("Review complete");
+    }
+  };
+  const finish = () => {
+    ExamRunning(false);
+    const correct = exam.filter(
+        (q) =>
+          (answers[q.id] || "").toLowerCase().trim() ===
+            q.a.toLowerCase().trim() ||
+          q.choices
+            .find((c) => c.startsWith(q.a.toUpperCase() + ")"))
+            ?.slice(3)
+            .toLowerCase()
+            .trim() === (answers[q.id] || "").toLowerCase().trim(),
+      ),
+      wrong = exam.filter((q) => !correct.includes(q));
+    S((d) => ({
+      ...d,
+      activeExam: null,
+      mistakes: [
+        ...wrong
+          .map((q) => ({
+            id: id(),
+            questionId: q.id,
+            question: q.q,
+            selectedAnswer: answers[q.id] || "",
+            answer: q.a,
+            note: q.ex || "",
+            subject: db.exams.find((x) => x.id === examId)?.subject || "",
+            topicId: q.topicId || "",
+            examTitle: db.exams.find((x) => x.id === examId)?.title || "Exam",
+            examId,
+            date: today(),
+            source: "exam",
+            resolved: false,
+          }))
+          .filter(
+            (mistake) =>
+              !(d.mistakes || []).some(
+                (old) =>
+                  !old.resolved &&
+                  old.examId === mistake.examId &&
+                  old.questionId === mistake.questionId,
+              ),
+          ),
+        ...(d.mistakes || []),
+      ],
+      attempts: [
+        {
+          id: id(),
+          examId,
+          title: db.exams.find((x) => x.id === examId)?.title || "Exam",
+          date: today(),
+          score: correct.length,
+          total: exam.length,
+          wrong: wrong.map((q) => q.id),
+          answers: exam.map((q) => ({
+            questionId: q.id,
+            question: q.q,
+            type: q.type,
+            choices: q.choices || [],
+            correctAnswer: q.a,
+            selectedAnswer: answers[q.id] || "",
+            confidence: confidenceAnswers[q.id] || null,
+            explanation: q.ex || "",
+            topicId: q.topicId || "",
+            tags: q.tags || [],
+          })),
+        },
+        ...d.attempts,
+      ],
+      events: [
+        {
+          id: id(),
+          date: today(),
+          type: "exam",
+          label: "Exam completed",
+          amount: exam.length,
+        },
+        ...d.events,
+      ],
+    }));
+    Done(true);
+  };
+  useEffect(() => {
+    if (!exam.length || done || !examId) return;
+    S((d) => ({
+      ...d,
+      activeExam: {
+        examId,
+        questions: exam,
+        answers,
+        confidenceAnswers,
+        index: ei,
+        seconds: examSeconds,
+        savedAt: Date.now(),
+      },
+    }));
+  }, [exam, answers, confidenceAnswers, ei, examId, done]);
+  useEffect(() => {
+    if (!examRunning || done) return;
+    const t = setInterval(() => ExamSeconds((v) => Math.max(0, v - 1)), 1000);
+    return () => clearInterval(t);
+  }, [examRunning, done]);
+  useEffect(() => {
+    if (examRunning && examSeconds === 0 && !done) {
+      ExamRunning(false);
+      finish();
+    }
+  }, [examSeconds, examRunning, done]);
+  const backup = () =>
+    download(
+      "study-hub-backup.md",
+      "---\ntype: study-hub-backup\nversion: 5\n---\n\n# Study Hub Backup\n\n```json\n" +
+        JSON.stringify(db, null, 2) +
+        "\n```\n",
+    );
+  const restore = async (f) => {
+    if (!f) return;
+    try {
+      if (!/\.md$/i.test(f.name))
+        throw new Error("Only .md backups are supported");
+      const raw = await f.text();
+      const match = raw.match(/```json\s*([\s\S]*?)```/i);
+      if (!match) throw new Error("Backup JSON block not found");
+      const parsed = JSON.parse(match[1]);
+      if (
+        !parsed ||
+        !Array.isArray(parsed.subjects) ||
+        !Array.isArray(parsed.resources) ||
+        !Array.isArray(parsed.decks) ||
+        !Array.isArray(parsed.cards) ||
+        !Array.isArray(parsed.exams)
+      )
+        throw new Error("Backup structure is incomplete");
+      RestoreText(
+        JSON.stringify({
+          ...blank,
+          ...parsed,
+          reviewLogs: parsed.reviewLogs || [],
+          mistakes: parsed.mistakes || [],
+          dailyGoal: { ...blank.dailyGoal, ...(parsed.dailyGoal || {}) },
+        }),
+      );
+      M("restore-preview");
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Invalid backup");
+    }
+  };
+  const days = useMemo(() => {
+      const start = new Date();
+      start.setDate(start.getDate() - range + 1);
+      const map = new Map();
+      db.events
+        .filter((e) => filter === "all" || e.type === filter)
+        .forEach((e) => map.set(e.date, (map.get(e.date) || 0) + e.amount));
+      const a = [];
+      for (let d = new Date(start); d <= new Date(); d.setDate(d.getDate() + 1))
+        a.push({ date: dateKey(d), n: map.get(dateKey(d)) || 0 });
+      return a;
+    }, [db.events, range, filter]),
+    max = Math.max(1, ...days.map((d) => d.n)),
+    level = (n) => (n ? Math.ceil((n / max) * 4) : 0),
+    pad = (new Date(days[0]?.date + "T00:00:00").getDay() + 6) % 7,
+    grid = [...Array(pad).fill(null), ...days],
+    weeks = Array.from({ length: Math.ceil(grid.length / 7) }, (_, i) =>
+      grid.slice(i * 7, i * 7 + 7),
+    );
+  const streak = useMemo(() => {
+      const set = new Set(db.events.map((e) => e.date));
+      let d = new Date(),
+        n = 0;
+      if (!set.has(today())) d.setDate(d.getDate() - 1);
+      while (set.has(dateKey(d))) {
+        n++;
+        d.setDate(d.getDate() - 1);
+      }
+      return n;
+    }, [db.events]),
+    wrong = db.attempts.flatMap((a) =>
+      (a.answers || [])
+        .filter((answer) => {
+          const selected = String(answer.selectedAnswer || "")
+            .toLowerCase()
+            .trim();
+          const correct = String(answer.correctAnswer || "")
+            .toLowerCase()
+            .trim();
+          return (
+            selected !== correct &&
+            !(answer.choices || []).some(
+              (c) =>
+                c.startsWith(
+                  String(answer.correctAnswer).toUpperCase() + ")",
+                ) && c.slice(3).toLowerCase().trim() === selected,
+            )
+          );
+        })
+        .map((q) => ({ a, q })),
+    );
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <b>S</b> Study Hub
+        </div>
+        <small className="side-label">WORKSPACE</small>
+        <nav>
+          {nav.map(([n, Icon]) => (
+            <button
+              className={page === n ? "nav-item active" : "nav-item"}
+              key={n}
+              onClick={() => {
+                P(n);
+                R(null);
+              }}
+            >
+              <Icon size={15} />
+              {n}
+            </button>
+          ))}
+        </nav>
+        <button
+          className="nav-item settings-link"
+          onClick={() => P("Settings")}
+        >
+          <Settings size={15} /> Settings & Data
+        </button>
+        <small className="local-status">● Saved locally</small>
+      </aside>
+      <main className="main-area">
+        <header className="topbar">
+          <b>{page}</b>
+          <div className="top-actions">
+            <label className="search">
+              <Search size={13} />
+              <input
+                ref={searchInput}
+                value={query}
+                onChange={(e) => Q(e.target.value)}
+                placeholder="Search"
+              />
+            </label>
+            <button
+              className="icon-btn"
+              aria-label="Toggle color theme"
+              title={dark ? "Switch to light mode" : "Switch to dark mode"}
+              onClick={() => Dark(!dark)}
+            >
+              {dark ? <Sun size={14} /> : <Moon size={14} />}
+            </button>
+          </div>
+          {query.trim() && (
+            <div className="global-search-results">
+              {db.resources
+                .filter((x) =>
+                  (x.title + x.md + (x.tags || []).join(" "))
+                    .toLowerCase()
+                    .includes(query.toLowerCase()),
+                )
+                .slice(0, 3)
+                .map((x) => (
+                  <button
+                    key={x.id}
+                    onClick={() => {
+                      P("Library");
+                      R(x);
+                      Q("");
+                    }}
+                  >
+                    <BookOpen size={13} />
+                    <span>
+                      {x.title}
+                      <small>Library</small>
+                    </span>
+                  </button>
+                ))}
+              {db.decks
+                .filter((x) =>
+                  (x.name + (x.tags || []).join(" "))
+                    .toLowerCase()
+                    .includes(query.toLowerCase()),
+                )
+                .slice(0, 3)
+                .map((x) => (
+                  <button
+                    key={x.id}
+                    onClick={() => {
+                      P("Flashcards");
+                      Deck(x.id);
+                      Q("");
+                    }}
+                  >
+                    <Layers size={13} />
+                    <span>
+                      {x.name}
+                      <small>Deck</small>
+                    </span>
+                  </button>
+                ))}
+              {db.exams
+                .filter((x) =>
+                  (x.title + x.questions.map((q) => q.q).join(" "))
+                    .toLowerCase()
+                    .includes(query.toLowerCase()),
+                )
+                .slice(0, 3)
+                .map((x) => (
+                  <button
+                    key={x.id}
+                    onClick={() => {
+                      P("Exams");
+                      ExamTab("sets");
+                      Q("");
+                    }}
+                  >
+                    <ClipboardCheck size={13} />
+                    <span>
+                      {x.title}
+                      <small>Exam</small>
+                    </span>
+                  </button>
+                ))}
+              {db.topics
+                .filter((x) =>
+                  x.title.toLowerCase().includes(query.toLowerCase()),
+                )
+                .slice(0, 3)
+                .map((x) => (
+                  <button
+                    key={x.id}
+                    onClick={() => {
+                      P("Learning Path");
+                      Q("");
+                    }}
+                  >
+                    <Route size={13} />
+                    <span>
+                      {x.title}
+                      <small>Topic</small>
+                    </span>
+                  </button>
+                ))}
+              {!db.resources.some((x) =>
+                (x.title + x.md).toLowerCase().includes(query.toLowerCase()),
+              ) &&
+                !db.decks.some((x) =>
+                  x.name.toLowerCase().includes(query.toLowerCase()),
+                ) &&
+                !db.exams.some((x) =>
+                  x.title.toLowerCase().includes(query.toLowerCase()),
+                ) &&
+                !db.topics.some((x) =>
+                  x.title.toLowerCase().includes(query.toLowerCase()),
+                ) && <p>No matching items</p>}
+            </div>
+          )}
+        </header>
+        <CloudSync
+          db={db}
+          onLoad={(data) =>
+            S({
+              ...blank,
+              ...data,
+              reviewLogs: data.reviewLogs || [],
+              mistakes: data.mistakes || [],
+              recallSessions: data.recallSessions || [],
+              dailyGoal: { ...blank.dailyGoal, ...(data.dailyGoal || {}) },
+            })
+          }
+          onNotify={notify}
+          visible={page === "Settings"}
+        />
+        <div className="page-content" key={page}>
+          {page === "Today" && (
+            <>
+              <div className="page-heading">
+                <div>
+                  <small>
+                    {new Date().toLocaleDateString("en-US", {
+                      weekday: "long",
+                      month: "long",
+                      day: "numeric",
+                    })}
+                  </small>
+                  <h1>Today</h1>
+                </div>
+                <button
+                  className="primary"
+                  onClick={() => {
+                    F({ date: today(), kind: "task" });
+                    M("task");
+                  }}
+                >
+                  <Plus size={13} /> Add task
+                </button>
+              </div>
+              <section className="daily-goal">
+                <div className="section-head">
+                  <h2>Daily goals</h2>
+                  <button
+                    className="text-btn"
+                    onClick={() => {
+                      F({ ...db.dailyGoal });
+                      M("daily-goal");
+                    }}
+                  >
+                    Edit goals
+                  </button>
+                </div>
+                <div className="goal-line">
+                  <span>Flashcards</span>
+                  <b>
+                    {todayReviews}/{db.dailyGoal.cards}
+                  </b>
+                  <progress
+                    value={todayReviews}
+                    max={Math.max(1, db.dailyGoal.cards)}
+                  />
+                </div>
+                <div className="goal-line">
+                  <span>Focus minutes</span>
+                  <b>
+                    {todayFocus}/{db.dailyGoal.focusMinutes}
+                  </b>
+                  <progress
+                    value={todayFocus}
+                    max={Math.max(1, db.dailyGoal.focusMinutes)}
+                  />
+                </div>
+                <div className="goal-line">
+                  <span>Tasks completed</span>
+                  <b>
+                    {todayTasks}/{db.dailyGoal.tasks}
+                  </b>
+                  <progress
+                    value={todayTasks}
+                    max={Math.max(1, db.dailyGoal.tasks)}
+                  />
+                </div>
+                {db.tasks.some((t) => !t.done && t.date < today()) && (
+                  <p className="overdue-note">
+                    {db.tasks.filter((t) => !t.done && t.date < today()).length}{" "}
+                    overdue tasks ·{" "}
+                    <button className="text-btn" onClick={() => P("Planner")}>
+                      Review in Planner
+                    </button>
+                  </p>
+                )}
+              </section>
+              <div className="today-grid">
+                <div>
+                  <div className="section-head">
+                    <h2>Due for review</h2>
+                    <button className="text-btn" onClick={() => review(due)}>
+                      Review all ›
+                    </button>
+                  </div>
+                  {db.decks
+                    .filter((d) => due.some((c) => c.deck === d.id))
+                    .map((d) => (
+                      <button
+                        className="row-button"
+                        key={d.id}
+                        onClick={() =>
+                          review(due.filter((c) => c.deck === d.id))
+                        }
+                      >
+                        <span>
+                          <b>{d.name}</b>
+                          <small>{subjectName(d.subject)}</small>
+                        </span>
+                        <em>{due.filter((c) => c.deck === d.id).length} due</em>
+                      </button>
+                    ))}
+                  {!due.length && <p className="empty">No cards due.</p>}
+                  <div className="section-head top-gap">
+                    <h2>Today's tasks</h2>
+                    <button className="text-btn" onClick={() => P("Planner")}>
+                      Planner ›
+                    </button>
+                  </div>
+                  {db.tasks
+                    .filter((t) => t.date === today() && !t.done)
+                    .map((t) => (
+                      <label className="task-row" key={t.id}>
+                        <input
+                          type="checkbox"
+                          onChange={(e) =>
+                            S((d) => ({
+                              ...d,
+                              tasks: [
+                                ...d.tasks.map((x) =>
+                                  x.id === t.id
+                                    ? { ...x, done: e.target.checked }
+                                    : x,
+                                ),
+                                ...(e.target.checked &&
+                                t.repeat &&
+                                t.repeat !== "none"
+                                  ? [
+                                      {
+                                        ...t,
+                                        id: id(),
+                                        date: nextTaskDate(t.date, t.repeat),
+                                        done: false,
+                                      },
+                                    ]
+                                  : []),
+                              ],
+                              events: e.target.checked
+                                ? [
+                                    {
+                                      id: id(),
+
+[executed on device: nutjukka-b760mpglightningd4 (cd22b790-ac87-46cb-898e-3f352737d69d)]
