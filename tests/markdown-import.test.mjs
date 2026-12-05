@@ -114,5 +114,3 @@ test("app exam parser preserves True/False keys and bullet MCQ options", () => {
   assert.deepEqual(parsed.questions[1].choices, ["A) True", "B) False"]);
   assert.equal(parsed.questions[1].a, "A");
 });
-
-[executed on device: nutjukka-b760mpglightningd4 (cd22b790-ac87-46cb-898e-3f352737d69d)]

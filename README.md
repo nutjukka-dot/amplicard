@@ -130,5 +130,3 @@ npm run build
 The Markdown parser tests cover MCQ / True-False parsing, malformed input, multiline flashcard answers, duplicate detection and True/False answer-key handling. Run the commands above before releasing changes. A manual browser interaction pass is still recommended after deployment.
 
 The development server is intended to run locally on port 5174. The production build includes a service worker and manifest; after the first successful online load, the app shell and static assets are cached for offline access.
-
-[executed on device: nutjukka-b760mpglightningd4 (cd22b790-ac87-46cb-898e-3f352737d69d)]

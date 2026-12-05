@@ -16,5 +16,3 @@ if (import.meta.env.PROD && "serviceWorker" in navigator) {
     });
   });
 }
-
-[executed on device: nutjukka-b760mpglightningd4 (cd22b790-ac87-46cb-898e-3f352737d69d)]
